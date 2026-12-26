@@ -16,7 +16,12 @@ const app = express();
 const PORT = process.env.PORT || 5000;
 const JWT_SECRET = process.env.JWT_SECRET || "development_only_change_me";
 if (JWT_SECRET === "development_only_change_me" && process.env.NODE_ENV === "production") throw new Error("Set a strong JWT_SECRET in production.");
-app.use(cors({ origin: process.env.CLIENT_ORIGIN || "http://localhost:5173" }));
+app.use(cors({
+  origin: [
+    "http://localhost:5173",
+    "https://cavire-ai-code-review-assistant.pages.dev"
+  ]
+}));
 app.use(express.json({ limit: "1mb" }));
 app.disable("x-powered-by");
 
