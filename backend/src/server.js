@@ -8,7 +8,8 @@ const path = require("path");
 const fs = require("fs");
 const crypto = require("crypto");
 const { sendPasswordResetEmail } = require("./emailService");
-const db = require("./db");
+const connectMongo = require("./mongo");
+const { User, Review, Finding, PasswordReset } = require("./models");
 const { analyzeCode } = require("./analyzer");
 
 const app = express();
@@ -36,52 +37,153 @@ function auth(req, res, next) {
   try { req.user = jwt.verify(token, JWT_SECRET); next(); }
   catch { return res.status(401).json({ message: "Session expired. Please log in again." }); }
 }
-function safeUser(user) { return { id: user.id, name: user.name, email: user.email }; }
+function safeUser(user) {
+  return {
+    id: String(user._id),
+    name: user.name,
+    email: user.email
+  };
+}
 
 app.get("/api/health", (_req, res) => res.json({ success: true, message: "CAVIRE API is running" }));
 
 app.post("/api/auth/signup", async (req, res) => {
   try {
     const { name, email, password } = req.body || {};
-    if (typeof name !== "string" || typeof email !== "string" || typeof password !== "string" || !name.trim() || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || password.length < 8 || password.length > 200)
-      return res.status(400).json({ message: "Enter name, email and a password with at least 8 characters." });
-    if (name.trim().length > 80) return res.status(400).json({ message: "Name must be 80 characters or fewer." });
+
+    if (
+      typeof name !== "string" ||
+      typeof email !== "string" ||
+      typeof password !== "string" ||
+      !name.trim() ||
+      !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ||
+      password.length < 8 ||
+      password.length > 200
+    ) {
+      return res.status(400).json({
+        message: "Enter name, email and a password with at least 8 characters."
+      });
+    }
+
+    if (name.trim().length > 80) {
+      return res.status(400).json({
+        message: "Name must be 80 characters or fewer."
+      });
+    }
+
+    const normalizedEmail = email.toLowerCase().trim();
+
+    const existingUser = await User.findOne({ email: normalizedEmail });
+
+    if (existingUser) {
+      return res.status(400).json({
+        message: "Email already registered."
+      });
+    }
+
     const hash = await bcrypt.hash(password, 12);
-    const result = db.prepare("INSERT INTO users (name,email,password_hash) VALUES (?,?,?)").run(name.trim(), email.toLowerCase().trim(), hash);
-    const user = { id: Number(result.lastInsertRowid), name: name.trim(), email: email.toLowerCase().trim() };
-    const token = jwt.sign(user, JWT_SECRET, { expiresIn: "7d" });
-    res.status(201).json({ token, user });
-  } catch (e) { res.status(400).json({ message: e.code === "SQLITE_CONSTRAINT_UNIQUE" ? "Email already registered." : "Could not create account." }); }
+
+    const user = await User.create({
+      name: name.trim(),
+      email: normalizedEmail,
+      password_hash: hash
+    });
+
+    const publicUser = safeUser(user);
+    const token = jwt.sign(publicUser, JWT_SECRET, {
+      expiresIn: "7d"
+    });
+
+    res.status(201).json({ token, user: publicUser });
+
+  } catch (e) {
+    res.status(400).json({
+      message: e.code === 11000
+        ? "Email already registered."
+        : "Could not create account."
+    });
+  }
 });
 app.post("/api/auth/login", async (req, res) => {
-  const { email, password } = req.body || {};
-  const user = db.prepare("SELECT * FROM users WHERE email = ?").get(String(email || "").toLowerCase().trim());
-  if (!user || !(await bcrypt.compare(password || "", user.password_hash))) return res.status(401).json({ message: "Invalid email or password." });
-  const publicUser = safeUser(user);
-  res.json({ token: jwt.sign(publicUser, JWT_SECRET, { expiresIn: "7d" }), user: publicUser });
+  try {
+    const { email, password } = req.body || {};
+
+    const user = await User.findOne({
+      email: String(email || "").toLowerCase().trim()
+    });
+
+    if (!user || !(await bcrypt.compare(password || "", user.password_hash))) {
+      return res.status(401).json({
+        message: "Invalid email or password."
+      });
+    }
+
+    const publicUser = safeUser(user);
+
+    res.json({
+      token: jwt.sign(publicUser, JWT_SECRET, { expiresIn: "7d" }),
+      user: publicUser
+    });
+
+  } catch (error) {
+    console.error("Login error:", error.message);
+    res.status(500).json({ message: "Login failed." });
+  }
 });
-app.get("/api/auth/me", auth, (req, res) => {
-  const user = db.prepare("SELECT id,name,email FROM users WHERE id=?").get(req.user.id);
-  if (!user) return res.status(404).json({ message: "User not found." });
-  res.json({ user });
+app.get("/api/auth/me", auth, async (req, res) => {
+  try {
+    const user = await User.findById(req.user.id).select("name email");
+
+    if (!user) {
+      return res.status(404).json({ message: "User not found." });
+    }
+
+    res.json({ user: safeUser(user) });
+
+  } catch (error) {
+    res.status(500).json({ message: "Could not fetch user details." });
+  }
 });
-app.put("/api/profile", auth, (req, res) => {
-  const name = String(req.body.name || "").trim();
-  if (!name) return res.status(400).json({ message: "Name is required." });
-  db.prepare("UPDATE users SET name=? WHERE id=?").run(name, req.user.id);
-  res.json({ user: db.prepare("SELECT id,name,email FROM users WHERE id=?").get(req.user.id) });
+app.put("/api/profile", auth, async (req, res) => {
+  try {
+    const name = String(req.body.name || "").trim();
+
+    if (!name) {
+      return res.status(400).json({ message: "Name is required." });
+    }
+
+    if (name.length > 80) {
+      return res.status(400).json({ message: "Name must be 80 characters or fewer." });
+    }
+
+    const user = await User.findByIdAndUpdate(
+      req.user.id,
+      { name },
+      { new: true, runValidators: true }
+    ).select("name email");
+
+    if (!user) {
+      return res.status(404).json({ message: "User not found." });
+    }
+
+    res.json({ user: safeUser(user) });
+
+  } catch (error) {
+    res.status(500).json({ message: "Could not update profile." });
+  }
 });
 app.post("/api/auth/forgot-password", async (req, res) => {
   try {
     const email = String(req.body.email || "").toLowerCase().trim();
 
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-      return res.status(400).json({ message: "Enter a valid email address." });
+      return res.status(400).json({
+        message: "Enter a valid email address."
+      });
     }
 
-    const user = db.prepare("SELECT id, email FROM users WHERE email=?").get(email);
+    const user = await User.findOne({ email });
 
-    // Do not reveal whether an account exists.
     if (!user) {
       return res.json({
         message: "If an account exists, a password reset email will be sent."
@@ -92,12 +194,13 @@ app.post("/api/auth/forgot-password", async (req, res) => {
     const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
     const expiresAt = Date.now() + 15 * 60 * 1000;
 
-    db.prepare("DELETE FROM password_resets WHERE user_id=?").run(user.id);
+    await PasswordReset.deleteMany({ user_id: user._id });
 
-    db.prepare(`
-      INSERT INTO password_resets (user_id, token_hash, expires_at)
-      VALUES (?, ?, ?)
-    `).run(user.id, tokenHash, expiresAt);
+    await PasswordReset.create({
+      user_id: user._id,
+      token_hash: tokenHash,
+      expires_at: expiresAt
+    });
 
     const resetLink =
       `${process.env.CLIENT_ORIGIN}/reset-password?token=${token}`;
@@ -107,9 +210,12 @@ app.post("/api/auth/forgot-password", async (req, res) => {
     res.json({
       message: "If an account exists, a password reset email will be sent."
     });
+
   } catch (error) {
     console.error("Forgot password error:", error.message);
-    res.status(500).json({ message: "Unable to send reset email. Please try again later." });
+    res.status(500).json({
+      message: "Unable to send reset email. Please try again later."
+    });
   }
 });
 app.post("/api/auth/reset-password", async (req, res) => {
@@ -131,10 +237,11 @@ app.post("/api/auth/reset-password", async (req, res) => {
       .update(token)
       .digest("hex");
 
-    const reset = db.prepare(`
-      SELECT * FROM password_resets
-      WHERE token_hash=? AND used=0 AND expires_at>?
-    `).get(tokenHash, Date.now());
+    const reset = await PasswordReset.findOne({
+      token_hash: tokenHash,
+      used: false,
+      expires_at: { $gt: Date.now() }
+    });
 
     if (!reset) {
       return res.status(400).json({
@@ -144,20 +251,21 @@ app.post("/api/auth/reset-password", async (req, res) => {
 
     const passwordHash = await bcrypt.hash(password, 12);
 
-    const updatePassword = db.transaction(() => {
-      db.prepare("UPDATE users SET password_hash=? WHERE id=?")
-        .run(passwordHash, reset.user_id);
-
-      db.prepare("UPDATE password_resets SET used=1 WHERE id=?")
-        .run(reset.id);
-
-      db.prepare("DELETE FROM password_resets WHERE user_id=? AND id<>?")
-        .run(reset.user_id, reset.id);
+    await User.findByIdAndUpdate(reset.user_id, {
+      password_hash: passwordHash
     });
 
-    updatePassword();
+    reset.used = true;
+    await reset.save();
 
-    res.json({ message: "Password reset successfully. Please log in." });
+    await PasswordReset.deleteMany({
+      user_id: reset.user_id,
+      _id: { $ne: reset._id }
+    });
+
+    res.json({
+      message: "Password reset successfully. Please log in."
+    });
 
   } catch (error) {
     console.error("Reset password error:", error.message);
@@ -187,55 +295,204 @@ async function requestAI(code, language, staticResult) {
 app.post("/api/reviews", auth, upload.single("file"), async (req, res) => {
   let code = req.body.code || "";
   const language = String(req.body.language || "javascript").toLowerCase();
-  const supportedLanguages = new Set(["javascript", "typescript", "python", "java", "c", "cpp", "c++", "php", "other"]);
-  if (!supportedLanguages.has(language)) return res.status(400).json({ message: "Unsupported programming language." });
-  const projectName = String(req.body.projectName || "Untitled Review").trim().slice(0, 100) || "Untitled Review";
+  const supportedLanguages = new Set([
+    "javascript", "typescript", "python", "java",
+    "c", "cpp", "c++", "php", "other"
+  ]);
+
+  if (!supportedLanguages.has(language)) {
+    return res.status(400).json({ message: "Unsupported programming language." });
+  }
+
+  const projectName = String(req.body.projectName || "Untitled Review")
+    .trim().slice(0, 100) || "Untitled Review";
+
   let fileName = req.body.fileName || "pasted-code";
+  let createdReview = null;
+
   try {
     if (req.file) {
       fileName = req.file.originalname;
       code = fs.readFileSync(req.file.path, "utf8");
     }
-    if (!code.trim()) return res.status(400).json({ message: "Paste code or upload a source file." });
-    if (code.length > 50000) return res.status(413).json({ message: "Code is too large. Limit is 50,000 characters." });
+
+    if (!code.trim()) {
+      return res.status(400).json({ message: "Paste code or upload a source file." });
+    }
+
+    if (code.length > 50000) {
+      return res.status(413).json({ message: "Code is too large. Limit is 50,000 characters." });
+    }
+
     const result = analyzeCode(code, language, fileName);
+
     let aiReview = null;
     let aiWarning = null;
-    try { aiReview = await requestAI(code, language, result); }
-    catch (e) { aiWarning = `AI review unavailable: ${e.message}. Static analysis was completed.`; }
-    const insert = db.prepare(`INSERT INTO reviews (user_id,project_name,language,file_name,code,overall_score,summary,metrics_json,ai_review)
-      VALUES (?,?,?,?,?,?,?,?,?)`).run(req.user.id, projectName, language, fileName, code, result.score, result.summary, JSON.stringify(result.metrics), aiReview);
-    const reviewId = Number(insert.lastInsertRowid);
-    const addFinding = db.prepare(`INSERT INTO findings (review_id,severity,issue,explanation,suggested_fix,file_name,line_number) VALUES (?,?,?,?,?,?,?)`);
-    const transaction = db.transaction(items => items.forEach(f => addFinding.run(reviewId,f.severity,f.issue,f.explanation,f.suggested_fix,f.file_name,f.line_number)));
-    transaction(result.findings);
-    const review = getReview(reviewId, req.user.id);
+
+    try {
+      aiReview = await requestAI(code, language, result);
+    } catch (e) {
+      aiWarning = `AI review unavailable: ${e.message}. Static analysis was completed.`;
+    }
+
+    createdReview = await Review.create({
+      user_id: req.user.id,
+      project_name: projectName,
+      language,
+      file_name: fileName,
+      code,
+      overall_score: result.score,
+      summary: result.summary,
+      metrics_json: result.metrics,
+      ai_review: aiReview
+    });
+
+    try {
+      if (result.findings.length > 0) {
+        await Finding.insertMany(
+          result.findings.map(f => ({
+            review_id: createdReview._id,
+            severity: f.severity,
+            issue: f.issue,
+            explanation: f.explanation,
+            suggested_fix: f.suggested_fix,
+            file_name: f.file_name,
+            line_number: f.line_number
+          }))
+        );
+      }
+    } catch (error) {
+      await Review.findByIdAndDelete(createdReview._id);
+      throw error;
+    }
+
+    const review = await getReview(createdReview._id, req.user.id);
+
     res.status(201).json({ review, aiWarning });
-  } catch (e) { res.status(500).json({ message: "Review failed.", detail: e.message }); }
-  finally { if (req.file) fs.unlink(req.file.path, () => {}); }
+
+  } catch (e) {
+    console.error("Review error:", e.message);
+    res.status(500).json({ message: "Review failed.", detail: e.message });
+  } finally {
+    if (req.file) fs.unlink(req.file.path, () => {});
+  }
 });
 
-function getReview(id, userId) {
-  const r = db.prepare("SELECT * FROM reviews WHERE id=? AND user_id=?").get(id,userId);
+async function getReview(id, userId) {
+  const r = await Review.findOne({
+    _id: id,
+    user_id: userId
+  });
+
   if (!r) return null;
-  const findings = db.prepare("SELECT severity,issue,explanation,suggested_fix AS suggestedFix,file_name AS fileName,line_number AS lineNumber FROM findings WHERE review_id=? ORDER BY id").all(id);
-  return { id:r.id, projectName:r.project_name, language:r.language, fileName:r.file_name, sourceCode:r.code, score:r.overall_score, summary:r.summary, metrics:JSON.parse(r.metrics_json), aiReview:r.ai_review, findings, createdAt:r.created_at };
+
+  const findings = await Finding.find({
+    review_id: r._id
+  }).sort({ _id: 1 }).lean();
+
+  return {
+    id: String(r._id),
+    projectName: r.project_name,
+    language: r.language,
+    fileName: r.file_name,
+    sourceCode: r.code,
+    score: r.overall_score,
+    summary: r.summary,
+    metrics: r.metrics_json,
+    aiReview: r.ai_review,
+    findings: findings.map(f => ({
+      severity: f.severity,
+      issue: f.issue,
+      explanation: f.explanation,
+      suggestedFix: f.suggested_fix,
+      fileName: f.file_name,
+      lineNumber: f.line_number
+    })),
+    createdAt: r.created_at
+  };
 }
-app.get("/api/reviews", auth, (req,res) => {
-  const q = `%${String(req.query.search || "").slice(0,80)}%`;
-  const rows = db.prepare(`SELECT id,project_name,language,file_name,overall_score,summary,created_at FROM reviews
-    WHERE user_id=? AND (project_name LIKE ? OR file_name LIKE ?) ORDER BY id DESC`).all(req.user.id,q,q);
-  res.json({ reviews: rows.map(r => ({ id:r.id, projectName:r.project_name, language:r.language, fileName:r.file_name, score:r.overall_score, summary:r.summary, createdAt:r.created_at })) });
+app.get("/api/reviews", auth, async (req, res) => {
+  try {
+    const search = String(req.query.search || "").slice(0, 80);
+
+    const filter = { user_id: req.user.id };
+
+    if (search) {
+      const safeSearch = search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const searchRegex = new RegExp(safeSearch, "i");
+
+      filter.$or = [
+        { project_name: searchRegex },
+        { file_name: searchRegex }
+      ];
+    }
+
+    const rows = await Review.find(filter)
+      .sort({ created_at: -1 })
+      .select("project_name language file_name overall_score summary created_at")
+      .lean();
+
+    res.json({
+      reviews: rows.map(r => ({
+        id: String(r._id),
+        projectName: r.project_name,
+        language: r.language,
+        fileName: r.file_name,
+        score: r.overall_score,
+        summary: r.summary,
+        createdAt: r.created_at
+      }))
+    });
+
+  } catch (error) {
+    console.error("Review history error:", error.message);
+    res.status(500).json({ message: "Could not load review history." });
+  }
 });
-app.get("/api/reviews/:id", auth, (req,res) => {
-  const review = getReview(Number(req.params.id), req.user.id);
-  if (!review) return res.status(404).json({ message:"Review not found." });
-  res.json({ review });
+app.get("/api/reviews/:id", auth, async (req, res) => {
+  try {
+    const review = await getReview(req.params.id, req.user.id);
+
+    if (!review) {
+      return res.status(404).json({ message: "Review not found." });
+    }
+
+    res.json({ review });
+
+  } catch (error) {
+    console.error("Get review error:", error.message);
+    res.status(500).json({ message: "Could not load review." });
+  }
 });
-app.delete("/api/reviews/:id", auth, (req,res) => {
-  const result = db.prepare("DELETE FROM reviews WHERE id=? AND user_id=?").run(Number(req.params.id),req.user.id);
-  if (!result.changes) return res.status(404).json({ message:"Review not found." });
-  res.json({ success:true });
+app.delete("/api/reviews/:id", auth, async (req, res) => {
+  try {
+    const review = await Review.findOne({
+      _id: req.params.id,
+      user_id: req.user.id
+    });
+
+    if (!review) {
+      return res.status(404).json({ message: "Review not found." });
+    }
+
+    await Finding.deleteMany({ review_id: review._id });
+    await Review.findByIdAndDelete(review._id);
+
+    res.json({ success: true });
+
+  } catch (error) {
+    console.error("Delete review error:", error.message);
+    res.status(500).json({ message: "Could not delete review." });
+  }
 });
 app.use((err,_req,res,_next) => res.status(err.code === "LIMIT_FILE_SIZE" ? 413 : 400).json({ message:err.message || "Request error." }));
-app.listen(PORT, () => console.log(`CAVIRE backend running at http://localhost:${PORT}`));
+connectMongo()
+  .then(() => {
+    app.listen(PORT, () => {
+      console.log(`CAVIRE backend running at http://localhost:${PORT}`);
+    });
+  })
+  .catch((error) => {
+    console.error("Backend startup failed:", error.message);
+    process.exit(1);
+  });
